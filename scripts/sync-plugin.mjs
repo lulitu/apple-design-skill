@@ -8,7 +8,7 @@
  * ships as Markdown that holds its code in a fenced block (assets/apple-style.css.md), and the
  * Markdown in the copy names that file. The copy leaves out the scripts, text marked repository-only
  * (see REPOSITORY_ONLY), and Apple's text (the generated guideline pages and references/hig-lookup.md),
- * which the skill reads from developer.apple.com when it needs a page. The directory also refuses
+ * which the plugin does without: a link to a page the copy leaves out becomes its text. The directory also refuses
  * symlinks, and Codex drops them when it installs a plugin, so the copy holds real files. The
  * repository root stays the source of truth.
  *
@@ -79,16 +79,19 @@ async function walk(base, rel) {
   return { files: parts.flatMap((p) => p.files), links: parts.flatMap((p) => p.links) };
 }
 
-/** The root files the copy is made from, relative to the root. Throws on a missing path or a symlink. */
+/** The root files the copy is made from, relative to the root, and the names of Apple's pages it leaves out. Throws on a missing path or a symlink. */
 async function sourceFiles(root) {
   const parts = await Promise.all(MIRRORED.map((rel) => walk(root, rel)));
   const absent = MIRRORED.filter((_, i) => parts[i].files.length + parts[i].links.length === 0);
   if (absent.length) throw new Error(`Missing from the repository root: ${absent.join(', ')}`);
   const links = parts.flatMap((p) => p.links);
   if (links.length) throw new Error(`The plugin cannot ship symlinks; replace these with files: ${links.join(', ')}`);
-  const files = parts.flatMap((p) => p.files);
-  const appleText = await Promise.all(files.map((rel) => isAppleText(root, rel)));
-  return files.filter((_, i) => !appleText[i]).sort();
+  const all = parts.flatMap((p) => p.files);
+  const appleText = await Promise.all(all.map((rel) => isAppleText(root, rel)));
+  return {
+    files: all.filter((_, i) => !appleText[i]).sort(),
+    pages: all.filter((rel, i) => appleText[i] && rel.startsWith('references/hig/')).map((rel) => path.posix.basename(rel, '.md')),
+  };
 }
 
 /** The text of a file the copy ships, other than an image. Throws unless it is UTF-8 without NUL bytes, as the directory requires. */
@@ -143,19 +146,47 @@ function stripRepositoryOnly(rel, text) {
   return out;
 }
 
+/** Inline Markdown links, as [text](target). */
+const LINK = /\[([^\]\n]*)\]\(([^)\s]+)\)/g;
+
+/** A link to a file the copy leaves out, such as one of Apple's pages, becomes its text: the copy has nothing to open there. */
+function unlinkLeftOut(rel, text, shipped) {
+  return text.replace(LINK, (link, label, target) => {
+    if (/^(?:[a-z][a-z0-9+.-]*:|#)/i.test(target)) return link;
+    const file = path.posix.join(path.posix.dirname(rel), target.split('#')[0]);
+    return shipped.has(file) ? link : label;
+  });
+}
+
+/**
+ * In the copy a page it leaves out is Apple's page, not a file, so buttons.md becomes buttons, with or without the
+ * folder before it. The plugin directory reads a name that ends in .md as a web address.
+ */
+function namePages(text, pages) {
+  if (pages.length === 0) return text;
+  const named = new RegExp(`(?<![\\w./-])(?:(?:references/)?hig/)?(${pages.map(escapeRegExp).join('|')})\\.md(?![\\w-]|\\.[\\w-])`, 'g');
+  return text.replace(named, (_, page) => page);
+}
+
 /** The copy as a map from paths relative to SKILL_DIR to their contents. */
 async function plannedCopy(root) {
-  const files = await sourceFiles(root);
+  const { files, pages } = await sourceFiles(root);
   const wrapped = files.filter((rel) => !ACCEPTED.test(rel));
   const taken = wrapped.map((rel) => `${rel}.md`).filter((rel) => files.includes(rel));
   if (taken.length) throw new Error(`The plugin cannot wrap code under a name a root file already has: ${taken.join(', ')}`);
+  const shipped = new Set(files.map((rel) => (wrapped.includes(rel) ? `${rel}.md` : rel)));
   const entries = await Promise.all(
     files.map(async (rel) => {
       const bytes = await readFile(path.join(root, rel));
       if (IMAGE.test(rel)) return [rel, bytes];
       const text = utf8Text(rel, bytes); // throws unless it is UTF-8 without NUL bytes
       if (wrapped.includes(rel)) return [`${rel}.md`, Buffer.from(wrapAsMarkdown(rel, text))];
-      if (MARKDOWN.test(rel)) return [rel, Buffer.from(nameWrapped(stripRepositoryOnly(rel, text), wrapped))];
+      if (MARKDOWN.test(rel)) {
+        const kept = stripRepositoryOnly(rel, text);
+        const renamed = nameWrapped(kept, wrapped);
+        const unlinked = unlinkLeftOut(rel, renamed, shipped);
+        return [rel, Buffer.from(namePages(unlinked, pages))];
+      }
       return [rel, bytes];
     }),
   );
@@ -239,10 +270,13 @@ async function main(args) {
   return 1;
 }
 
-/** True when node runs this file directly, false when another module imports it. */
+/**
+ * True when node runs this file directly, false when another module imports it. Both paths are
+ * resolved, because node resolves symlinks in the path it runs unless --preserve-symlinks-main is set.
+ */
 function isMain() {
   try {
-    return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
   } catch {
     return false;
   }

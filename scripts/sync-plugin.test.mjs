@@ -168,6 +168,24 @@ test('sync refuses a file whose wrapped name another file already has', () =>
     await assert.rejects(syncMirror(root), /assets\/apple-style\.css\.md/);
   }));
 
+test('the copy names a page it leaves out without the file extension', () =>
+  withRepo(async (root) => {
+    const skill = 'Cite `buttons.md › Style`. Load `hig/buttons.md` or `references/hig/buttons.md`, `references/tokens.md`, and `liquid-glass.md`.\n';
+    await writeFile(path.join(root, 'SKILL.md'), skill);
+    await syncMirror(root);
+    const copy = await readFile(path.join(root, SKILL_DIR, 'SKILL.md'), 'utf8');
+    assert.equal(copy, 'Cite `buttons › Style`. Load `buttons` or `buttons`, `references/tokens.md`, and `liquid-glass.md`.\n');
+  }));
+
+test('a link to a page the copy leaves out becomes its text', () =>
+  withRepo(async (root) => {
+    const guide = '# Liquid Glass\n\n> Curated guide\n\nSee [Buttons](buttons.md#style) and [Tokens](../tokens.md).\n';
+    await writeFile(path.join(root, 'references/hig/liquid-glass.md'), guide);
+    await syncMirror(root);
+    const copy = await readFile(path.join(root, SKILL_DIR, 'references/hig/liquid-glass.md'), 'utf8');
+    assert.match(copy, /See Buttons and \[Tokens\]\(\.\.\/tokens\.md\)\./);
+  }));
+
 test("the copy leaves out Apple's generated pages and the lookup table, and the check accepts that", () =>
   withRepo(async (root) => {
     await syncMirror(root);
@@ -280,6 +298,24 @@ test('the command line exits 1 on differences or a bad argument, and 0 once sync
     assert.equal(run('--check').status, 0);
   }));
 
+test('the command line also runs through a symlinked folder, with or without --preserve-symlinks-main', () =>
+  withRepo(async (root) => {
+    await copyFile(syncScript, path.join(root, 'scripts/sync-plugin.mjs'));
+    const outside = await mkdtemp(path.join(tmpdir(), 'sync-plugin-link-'));
+    try {
+      const linked = path.join(outside, 'repo');
+      await symlink(root, linked);
+      for (const flags of [[], ['--preserve-symlinks-main']]) {
+        const run = spawnSync(process.execPath, [...flags, path.join(linked, 'scripts/sync-plugin.mjs'), '--check'], { encoding: 'utf8' });
+        const how = flags.join(' ') || 'no option';
+        assert.equal(run.status, 1, `${how}: a missing copy is a difference\n${run.stdout}${run.stderr}`);
+        assert.match(run.stdout, /is out of date/, how);
+      }
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  }));
+
 test('importing the module from standard input neither runs nor crashes it', () => {
   const run = spawnSync(process.execPath, ['--input-type=module', '-'], {
     input: `await import(${JSON.stringify(pathToFileURL(syncScript).href)});`,
@@ -293,17 +329,19 @@ test('the committed plugin folder matches the repository root', async () => {
   assert.deepEqual(await diffMirror(repoRoot), clean, 'run node scripts/sync-plugin.mjs');
 });
 
-/** What the plugin directory accepts from a publisher that is not a Verified organization. */
-const ACCEPTED = /\.(md|txt|json|ya?ml|png|jpe?g|gif|webp|ico)$/i;
-const IMAGE = /\.(png|jpe?g|gif|webp|ico)$/i;
+/**
+ * What the plugin directory takes from a publisher that is not a Verified organization, and can check. Its validation
+ * also takes PNG, JPEG, GIF, WebP, and ICO images, but its automated review can't check those or fonts, and refuses a
+ * version that has one. So the plugin's one picture is an SVG.
+ */
+const ACCEPTED = /\.(md|txt|json|ya?ml|svg)$/i;
 
 test('the committed plugin holds only file types the plugin directory accepts', async () => {
   const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
   const files = (await listFiles(pluginDir)).filter((rel) => path.posix.basename(rel) !== '.DS_Store');
-  assert.deepEqual(files.filter((rel) => !ACCEPTED.test(rel)), [], 'only Markdown, text, JSON, YAML, and images');
-  const texts = files.filter((rel) => !IMAGE.test(rel));
-  const contents = await Promise.all(texts.map((rel) => readFile(path.join(pluginDir, rel))));
-  assert.deepEqual(texts.filter((_, i) => contents[i].subarray(0, 2).toString() === '#!'), [], 'no file starts with #!');
+  assert.deepEqual(files.filter((rel) => !ACCEPTED.test(rel)), [], 'only Markdown, text, JSON, YAML, and SVG: no bitmap image or font');
+  const contents = await Promise.all(files.map((rel) => readFile(path.join(pluginDir, rel))));
+  assert.deepEqual(files.filter((_, i) => contents[i].subarray(0, 2).toString() === '#!'), [], 'no file starts with #!');
   const utf8 = new TextDecoder('utf-8', { fatal: true });
   const isText = (bytes) => {
     try {
@@ -312,9 +350,9 @@ test('the committed plugin holds only file types the plugin directory accepts', 
       return false;
     }
   };
-  assert.deepEqual(texts.filter((_, i) => !isText(contents[i])), [], 'every text file is UTF-8 without NUL bytes');
+  assert.deepEqual(files.filter((_, i) => !isText(contents[i])), [], 'every file is UTF-8 text without NUL bytes');
   const bytes = contents.reduce((sum, b) => sum + b.length, 0);
-  assert.ok(bytes <= 500 * 1024, `${bytes} bytes besides images; the directory allows 500 KiB`);
+  assert.ok(bytes <= 500 * 1024, `${bytes} bytes; the directory allows 500 KiB`);
 });
 
 /**
@@ -355,6 +393,116 @@ test("the display names name the plugin's author as its maker", async () => {
   );
 });
 
+/** The elements of an SVG that only draws: shapes, text, gradients, and filters. The plugin directory takes no other SVG. */
+const SVG_DRAWS = /^(?:svg|defs|g|rect|circle|ellipse|line|polyline|polygon|path|text|tspan|linearGradient|radialGradient|stop|filter|fe(?!Image)[A-Z]\w*)$/;
+
+test("the plugin's one picture is its icon, an SVG, which is Codex's logo too", async () => {
+  const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
+  const manifest = async (rel) => JSON.parse(await readFile(path.join(pluginDir, rel), 'utf8'));
+  const icon = path.posix.normalize((await manifest('.claude-plugin/plugin.json')).icon);
+  const svgs = (await listFiles(pluginDir)).filter((rel) => /\.svg$/i.test(rel));
+  assert.deepEqual(svgs, [icon], "the directory's automated review can't check a bitmap image, so the icon is an SVG");
+  assert.equal(path.posix.normalize((await manifest('.codex-plugin/plugin.json')).interface.logo), icon, 'Codex shows the same icon');
+});
+
+test('the icon only draws, which is all the plugin directory takes in an SVG', async () => {
+  const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
+  const { icon } = JSON.parse(await readFile(path.join(pluginDir, '.claude-plugin/plugin.json'), 'utf8'));
+  assert.match(icon, /\.svg$/i, 'the icon is an SVG');
+  const svg = await readFile(path.join(pluginDir, icon), 'utf8');
+  const elements = [...new Set([...svg.matchAll(/<([A-Za-z][\w:.-]*)/g)].map((m) => m[1]))];
+  assert.deepEqual(elements.filter((name) => !SVG_DRAWS.test(name)), [], 'only shapes, text, gradients, and filters');
+  assert.doesNotMatch(svg, /<[!?]/, 'no document type, comment, or processing instruction');
+  assert.doesNotMatch(svg, /\s(?:on\w+|(?:xlink:)?href)\s*=|data:|url\((?!#)/i, 'no script, link, or embedded image');
+  assert.ok(Buffer.byteLength(svg) <= 256 * 1024, 'the directory takes an SVG of at most 256 KiB');
+});
+
+/**
+ * Text the plugin directory takes out of a plugin whose publisher is not a Verified organization: web addresses,
+ * commands, and the names that go with them. Its check matches words and names only some of the files, so these
+ * patterns are the kinds it listed, as far as they have turned up here.
+ */
+const DIRECTORY_TAKES_OUT = [
+  [/\bhttps?:\/\/|\bwww\./i, 'a web address'],
+  [/\b[a-z0-9-]+\.(?:com|org|net|io|dev|app)\b/i, 'a bare domain'],
+  [/[\w.+-]+@[\w-]+\.[a-z]{2,}/i, 'an email address'],
+  [/@[\w-]+\/[\w-]+/, 'a scoped package name'],
+  [/\b(?:un)?install|\bdownload/i, 'an install or download step'],
+  [/\b(?:npm|npx|pnpm|yarn|pip3?|brew|cargo|crate)\b/, 'a package manager'],
+  [/`(?:grep|rg|curl|wget|git|node|sudo)\b/, 'a shell command'],
+  [/\$\{?[A-Z_]{2,}/, 'a variable'],
+  [/&#x?[0-9a-f]+;|\\u[0-9a-f]{4}/i, 'a character code'],
+  [/\.mcp\.json|\.env\b|Info\.plist|\.gitattributes|\b(?:CLAUDE|AGENTS)\.md\b/, 'a settings or agent file'],
+];
+
+/** The plugin's text files as [path, text], without what the directory lets stay: the manifest's link fields and the SVG namespace. */
+async function pluginTexts(pluginDir) {
+  const files = (await listFiles(pluginDir)).filter((rel) => path.posix.basename(rel) !== '.DS_Store');
+  return Promise.all(files.map(async (rel) => {
+    const text = await readFile(path.join(pluginDir, rel), 'utf8');
+    if (rel === '.claude-plugin/plugin.json') {
+      const { homepage, repository, supportUrl, author: { url, ...author }, ...rest } = JSON.parse(text);
+      return [rel, JSON.stringify({ ...rest, author }, null, 2)];
+    }
+    return [rel, /\.svg$/i.test(rel) ? text.replace('xmlns="http://www.w3.org/2000/svg"', '') : text];
+  }));
+}
+
+test('no text in the plugin holds what the plugin directory takes out', async () => {
+  const texts = await pluginTexts(path.join(repoRoot, SKILL_DIR.split('/')[0]));
+  const found = texts.flatMap(([rel, text]) =>
+    text.split('\n').flatMap((line, i) =>
+      DIRECTORY_TAKES_OUT.filter(([pattern]) => pattern.test(line)).map(([, what]) => `${rel}:${i + 1} has ${what}`),
+    ),
+  );
+  assert.deepEqual(found, [], 'web addresses can stay only in the README and in the link fields of plugin.json');
+});
+
+test('the plugin names no Markdown file that it leaves out', async () => {
+  const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
+  const files = await listFiles(pluginDir);
+  const shipped = new Set(files.map((rel) => path.posix.basename(rel)));
+  const texts = await Promise.all(files.filter((rel) => /\.md$/i.test(rel)).map((rel) => readFile(path.join(pluginDir, rel), 'utf8')));
+  const named = new Set(texts.flatMap((text) => text.match(/[\w<>-]+(?:\.[\w-]+)*\.md\b/g) ?? []));
+  assert.deepEqual([...named].filter((name) => !shipped.has(name)).sort(), [], 'the directory reads a name such as buttons.md as a web address');
+});
+
+/** Markdown without its code: fenced blocks, and code spans, which can run on to the next line of a paragraph. */
+function withoutCode(markdown) {
+  return markdown
+    .replace(/^[ \t]*(`{3,}|~{3,})[^\n]*\n[\s\S]*?^[ \t]*\1[ \t]*$/gm, '')
+    .split(/\n[ \t]*\n/)
+    .map((paragraph) => paragraph.replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, ''))
+    .join('\n\n');
+}
+
+test("outside code formatting, a dotted name in the plugin's Markdown is the name of one of its files", async () => {
+  const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
+  const files = await listFiles(pluginDir);
+  const own = new Set(files.map((rel) => path.posix.basename(rel)).flatMap((name) => [name, name.replace(/\.md$/i, '')]));
+  const found = [];
+  for (const rel of files.filter((f) => /\.md$/i.test(f))) {
+    const text = withoutCode(await readFile(path.join(pluginDir, rel), 'utf8'));
+    const dotted = text.match(/(?<![\w./-])[A-Za-z0-9][\w-]*(?:\.[A-Za-z][\w-]*)*\.[A-Za-z][\w-]+/g) ?? [];
+    found.push(...dotted.filter((name) => !own.has(name)).map((name) => `${rel}: ${name}`));
+  }
+  assert.deepEqual(found, [], 'the directory flags code that looks like a web address, such as window.top');
+});
+
+test("every link in the plugin's Markdown leads to a file the plugin ships", async () => {
+  const pluginDir = path.join(repoRoot, SKILL_DIR.split('/')[0]);
+  const files = await listFiles(pluginDir);
+  const dead = [];
+  for (const rel of files.filter((f) => /\.md$/i.test(f))) {
+    const text = await readFile(path.join(pluginDir, rel), 'utf8');
+    for (const [, target] of text.matchAll(/\]\(([^)\s#][^)\s]*)\)/g)) {
+      const file = path.posix.join(path.posix.dirname(rel), target.split('#')[0]);
+      if (!files.includes(file)) dead.push(`${rel} links to ${target}`);
+    }
+  }
+  assert.deepEqual(dead, [], "a link the copy can't follow is a web address or a page the copy leaves out");
+});
+
 /** A command line of a shell or an interpreter, which the plugin directory reads for the files it names. */
 const COMMAND = /^(?:\$ )?(?:node|npx|python3?|bash|sh|zsh|deno|bun|ruby|perl)\s/;
 
@@ -383,5 +531,6 @@ test('check-refs passes on the committed plugin folder and names what the copy l
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /AGENTS\.md/);
   assert.match(result.stdout, /evals\/README\.md/);
-  assert.match(result.stdout, /scripts\/contrast\.mjs/);
+  assert.doesNotMatch(result.stdout, /não incluído/, 'the copy cites no page as a file');
+  assert.doesNotMatch(result.stdout, /scripts\//, 'the copy names no script');
 });
